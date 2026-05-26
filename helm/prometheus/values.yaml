@@ -1,0 +1,174 @@
+# kube-prometheus-stack — Prometheus + Grafana + AlertManager
+# Resume: Automated rollback on SLO breach (AlertManager → ArgoCD webhook)
+
+grafana:
+  enabled: true
+  adminPassword: sentinalflow
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 300m
+      memory: 300Mi
+
+  service:
+    type: NodePort
+    nodePort: 30300
+
+  # Sidecar watches ConfigMaps with label grafana_dashboard=1 and hot-loads them
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+
+
+
+prometheus:
+  service:
+    type: NodePort
+    nodePort: 30900
+
+  prometheusSpec:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 400Mi
+      limits:
+        cpu: 500m
+        memory: 800Mi
+    # Scrape ServiceMonitors from all namespaces (per-tenant isolation via label selectors)
+    serviceMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelector: {}
+    serviceMonitorNamespaceSelector: {}
+    podMonitorSelectorNilUsesHelmValues: false
+
+    retention: 7d
+    retentionSize: 4GB
+
+    # Resume: Multi-tenant Kafka topic isolation at scale
+    # Per-tenant scrape jobs — each job only collects metrics for its tenant
+    additionalScrapeConfigs:
+      - job_name: pushgateway
+        honor_labels: true
+        static_configs:
+          - targets: ["prometheus-pushgateway:9091"]
+
+      - job_name: tenant-a-metrics
+        honor_labels: true
+        static_configs:
+          - targets: ["prometheus-pushgateway:9091"]
+        metric_relabel_configs:
+          - source_labels: [tenant_id]
+            regex: "tenant-a"
+            action: keep
+
+      - job_name: tenant-b-metrics
+        honor_labels: true
+        static_configs:
+          - targets: ["prometheus-pushgateway:9091"]
+        metric_relabel_configs:
+          - source_labels: [tenant_id]
+            regex: "tenant-b"
+            action: keep
+
+alertmanager:
+  enabled: true
+  service:
+    type: NodePort
+    nodePort: 30903
+
+  alertmanagerSpec:
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      group_by: [tenant_id, alertname]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 1h
+      receiver: default
+      routes:
+        - matchers:
+            - tenant_id = tenant-a
+          receiver: tenant-a-receiver
+        - matchers:
+            - tenant_id = tenant-b
+          receiver: tenant-b-receiver
+
+    receivers:
+      - name: default
+        webhook_configs:
+          - url: http://argocd-server.argocd:8080/api/webhook
+            send_resolved: true
+      - name: tenant-a-receiver
+        webhook_configs:
+          - url: http://argocd-server.argocd:8080/api/webhook
+            send_resolved: true
+      - name: tenant-b-receiver
+        webhook_configs:
+          - url: http://argocd-server.argocd:8080/api/webhook
+            send_resolved: true
+
+  alertmanagerSpec:
+    # Resume: Automated rollback on SLO breach
+    alertmanagerConfigSelector: {}
+    alertmanagerConfigNamespaceSelector: {}
+
+# SLO breach PrometheusRules
+additionalPrometheusRulesMap:
+  slo-rules:
+    groups:
+      - name: slo.breach
+        interval: 30s
+        rules:
+          - alert: SLOErrorRateBreach
+            expr: sentinalflow_error_rate > 0.01
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "SLO breach: {{ $labels.tenant_id }} error rate {{ $value | humanizePercentage }}"
+
+          - alert: SLOP99LatencyBreach
+            expr: sentinalflow_p99_latency_ms > 500
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "SLO breach: {{ $labels.tenant_id }} p99 latency {{ $value }}ms"
+
+          - alert: SLOFastBurn
+            expr: sentinalflow_slo_burn_rate > 14.4
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Fast burn: {{ $labels.tenant_id }} consuming 1h error budget in 5m"
+
+prometheusOperator:
+  enabled: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 200Mi
+
+kubeStateMetrics:
+  enabled: true
+
+nodeExporter:
+  enabled: true

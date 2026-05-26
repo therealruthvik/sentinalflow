@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.tenant.id }}-app
+  namespace: {{ .Values.tenant.id }}
+  labels:
+    app: {{ .Values.tenant.id }}-app
+    sentinalflow/tenant: {{ .Values.tenant.id }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    app: {{ .Values.tenant.id }}-app
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: 80
+      protocol: TCP
+      name: http

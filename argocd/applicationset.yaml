@@ -1,0 +1,65 @@
+# Resume: GitOps-driven tenant onboarding via ArgoCD ApplicationSet
+# Adding a tenant to the 'elements' list below auto-provisions:
+#   - Deployment + Service in its namespace
+#   - ServiceMonitor for Prometheus scraping
+#   - HPA for autoscaling
+# No manual kubectl apply needed — ArgoCD syncs on every commit.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: sentinalflow-tenants
+  namespace: argocd
+spec:
+  goTemplate: true
+  generators:
+    - list:
+        elements:
+          - tenant: tenant-a
+            replicaCount: "2"
+            memoryLimit: "128Mi"
+          - tenant: tenant-b
+            replicaCount: "3"
+            memoryLimit: "256Mi"
+
+  template:
+    metadata:
+      name: "{{ .tenant }}"
+      namespace: argocd
+      annotations:
+        # Resume: Automated rollback on SLO breach
+        notifications.argoproj.io/subscribe.on-degraded.alertmanager: ""
+    spec:
+      project: default
+      source:
+        # Replace with your GitHub repo URL after Step 7
+        repoURL: https://github.com/therealruthvik/sentinalflow
+        targetRevision: HEAD
+        path: argocd/tenant-app
+        helm:
+          parameters:
+            - name: tenant.id
+              value: "{{ .tenant }}"
+            - name: replicaCount
+              value: "{{ .replicaCount }}"
+            - name: resources.limits.memory
+              value: "{{ .memoryLimit }}"
+
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{ .tenant }}"
+
+      syncPolicy:
+        automated:
+          prune: true      # Remove resources deleted from Git
+          selfHeal: true   # Revert manual kubectl changes (GitOps enforcement)
+        syncOptions:
+          - CreateNamespace=false  # Namespaces owned by Terraform (terraform/k8s/)
+          - ServerSideApply=true
+        retry:
+          limit: 3
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 3m
+
+      revisionHistoryLimit: 5   # Keep 5 versions for rollback

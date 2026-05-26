@@ -1,0 +1,23 @@
+{{- if .Values.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Values.tenant.id }}-app
+  namespace: {{ .Values.tenant.id }}
+  labels:
+    app: {{ .Values.tenant.id }}-app
+    sentinalflow/tenant: {{ .Values.tenant.id }}
+    # Label required by Prometheus operator to discover this ServiceMonitor
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app: {{ .Values.tenant.id }}-app
+  endpoints:
+    - port: http
+      path: {{ .Values.serviceMonitor.path }}
+      interval: {{ .Values.serviceMonitor.interval }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Values.tenant.id }}
+{{- end }}

@@ -1,0 +1,242 @@
+version: "3.8"
+
+# Resume: Multi-tenant Kafka topic isolation at scale
+# Resume: Spark Structured Streaming SLO aggregation pipeline
+
+networks:
+  sentinalflow-net:
+    driver: bridge
+
+volumes:
+  localstack-data:
+  redpanda-data:
+
+services:
+
+  # ── AWS Emulation (LocalStack) ───────────────────────────────────────────
+  localstack:
+    image: localstack/localstack:3.4
+    platform: linux/arm64
+    container_name: sf-localstack
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: s3,iam,sts,logs,cloudwatch
+      DEBUG: "0"
+      PERSISTENCE: "1"
+      AWS_DEFAULT_REGION: us-east-1
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
+    volumes:
+      - localstack-data:/var/lib/localstack
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - sentinalflow-net
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4566/_localstack/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Kafka Layer: Redpanda (ARM64-native, Kafka-compatible) ───────────────
+  # Replaces AWS MSK locally; Redpanda is the broker LocalStack MSK wraps in prod-like setups
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    platform: linux/arm64
+    container_name: sf-redpanda
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --mode dev-container
+      - --smp 2
+      - --memory 1G
+      - --default-log-level=warn
+    ports:
+      - "19092:19092"   # Kafka (host access)
+      - "18082:18082"   # Pandaproxy REST API
+      - "18081:18081"   # Schema Registry
+      - "9644:9644"     # Admin API
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    networks:
+      - sentinalflow-net
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9644/v1/status/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+
+  # Redpanda Console — Kafka UI for topic/consumer-group inspection
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v2.5.2
+    platform: linux/arm64
+    container_name: sf-redpanda-console
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_SCHEMAREGISTRY_ENABLED: "true"
+      KAFKA_SCHEMAREGISTRY_URLS: "http://redpanda:8081"
+    networks:
+      - sentinalflow-net
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # One-shot: create per-tenant Kafka topics (6 partitions = parallelism headroom)
+  kafka-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    platform: linux/arm64
+    container_name: sf-kafka-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    networks:
+      - sentinalflow-net
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo "Creating tenant-isolated Kafka topics (idempotent)..."
+        # Resume: Multi-tenant Kafka topic isolation at scale
+        rpk topic create tenant-a-metrics --brokers redpanda:9092 --partitions 6 --replicas 1 --config retention.ms=86400000  || true
+        rpk topic create tenant-b-metrics --brokers redpanda:9092 --partitions 6 --replicas 1 --config retention.ms=86400000  || true
+        rpk topic create tenant-a-logs    --brokers redpanda:9092 --partitions 3 --replicas 1 --config retention.ms=43200000  || true
+        rpk topic create tenant-b-logs    --brokers redpanda:9092 --partitions 3 --replicas 1 --config retention.ms=43200000  || true
+        rpk topic create slo-aggregates   --brokers redpanda:9092 --partitions 6 --replicas 1 --config retention.ms=604800000 || true
+        echo "Topic state:"
+        rpk topic list --brokers redpanda:9092
+    restart: "no"
+
+  # ── Spark Structured Streaming ───────────────────────────────────────────
+  # apache/spark standalone cluster — spark-class invoked directly (entrypoint is k8s-only)
+  spark-master:
+    image: apache/spark:3.5.1
+    platform: linux/arm64
+    container_name: sf-spark-master
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.master.Master
+      - --host
+      - spark-master
+      - --port
+      - "7077"
+      - --webui-port
+      - "8080"
+    user: root
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "7077:7077"   # Spark master RPC
+      - "8888:8080"   # Spark master Web UI
+      - "4040:4040"   # Active job UI
+    volumes:
+      - ./spark-jobs:/opt/spark-jobs:ro
+    networks:
+      - sentinalflow-net
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+
+  spark-worker-1:
+    image: apache/spark:3.5.1
+    platform: linux/arm64
+    container_name: sf-spark-worker-1
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - --cores
+      - "2"
+      - --memory
+      - 2g
+      - --webui-port
+      - "8081"
+      - spark://spark-master:7077
+    user: root
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8881:8081"
+    volumes:
+      - ./spark-jobs:/opt/spark-jobs:ro
+    networks:
+      - sentinalflow-net
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  spark-worker-2:
+    image: apache/spark:3.5.1
+    platform: linux/arm64
+    container_name: sf-spark-worker-2
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - --cores
+      - "2"
+      - --memory
+      - 2g
+      - --webui-port
+      - "8082"
+      - spark://spark-master:7077
+    user: root
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "8882:8082"
+    volumes:
+      - ./spark-jobs:/opt/spark-jobs:ro
+    networks:
+      - sentinalflow-net
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  # ── S3 Bucket Bootstrap ──────────────────────────────────────────────────
+  aws-init:
+    image: amazon/aws-cli:2.15.30
+    platform: linux/arm64
+    container_name: sf-aws-init
+    depends_on:
+      localstack:
+        condition: service_healthy
+    networks:
+      - sentinalflow-net
+    environment:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        EP="--endpoint-url http://localstack:4566"
+        echo "Bootstrapping S3 buckets..."
+        aws s3 mb s3://sf-metrics-tenant-a       $EP
+        aws s3 mb s3://sf-metrics-tenant-b       $EP
+        aws s3 mb s3://sf-spark-checkpoints      $EP
+        aws s3 mb s3://sf-slo-aggregates         $EP
+        echo "Bucket list:"
+        aws s3 ls $EP
+    restart: "no"

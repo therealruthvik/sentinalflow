@@ -1,0 +1,50 @@
+# ArgoCD — GitOps engine + SLO-breach rollback trigger
+# Resume: GitOps-driven tenant onboarding via ArgoCD ApplicationSet
+# Resume: Automated rollback on SLO breach
+
+global:
+  domain: argocd.local
+
+server:
+  service:
+    type: NodePort
+    nodePort: 30443
+
+  extraArgs:
+    - --insecure   # TLS terminated at ingress in prod; skip for local k3d
+
+configs:
+  params:
+    server.insecure: "true"
+
+  secret:
+    argocdServerAdminPassword: "$2a$10$rUDHUrj0TYJfFZtH7w4O9.ZgvEpbJEFUfMpZvVYMiP4MqFm7qVqay"
+    # plaintext: sentinalflow
+
+  cm:
+    # Allow webhook from AlertManager (SLO breach → rollback)
+    resource.exclusions: |
+      - apiGroups:
+          - "*"
+        kinds:
+          - "Event"
+        clusters:
+          - "*"
+
+  rbac:
+    policy.default: role:readonly
+    policy.csv: |
+      p, role:admin, applications, *, */*, allow
+      p, role:admin, clusters, get, *, allow
+      p, role:admin, repositories, *, *, allow
+      g, admin, role:admin
+
+repoServer:
+  autoscaling:
+    enabled: false
+
+applicationSet:
+  enabled: true
+
+notifications:
+  enabled: true

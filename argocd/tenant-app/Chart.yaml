@@ -1,0 +1,6 @@
+apiVersion: v2
+name: tenant-app
+description: SentinalFlow per-tenant application — deployed by ArgoCD ApplicationSet
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

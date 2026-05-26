@@ -1,0 +1,25 @@
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfplan
+.terraform.lock.hcl
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Spark
+spark-warehouse/
+
+# macOS
+.DS_Store
+
+# Secrets
+.env.local
+*.pem
+*.key
