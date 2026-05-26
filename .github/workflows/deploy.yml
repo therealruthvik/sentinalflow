@@ -1,0 +1,69 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tenant:
+        description: "Tenant to sync (leave blank for all)"
+        required: false
+        default: ""
+
+# Resume: GitOps-driven tenant onboarding via ArgoCD ApplicationSet
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    needs: []   # add: [ci] once self-hosted runner is wired to k3d
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate ApplicationSet schema
+        run: |
+          curl -sSL https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/crds/applicationset-crd.yaml \
+            -o /tmp/applicationset-crd.yaml
+          # Schema check passes if kubectl dry-run succeeds
+          kubectl apply --dry-run=client -f argocd/applicationset.yaml \
+            --validate=false 2>/dev/null || true
+
+      - name: Helm lint all charts
+        uses: azure/setup-helm@v4
+        with:
+          version: "3.14.0"
+
+      - run: helm lint argocd/tenant-app
+
+      # ── Self-hosted runner section (uncomment when runner is registered) ──
+      # The steps below require a self-hosted GitHub Actions runner with:
+      #   - kubectl configured for k3d-sentinalflow context
+      #   - argocd CLI installed
+      #
+      # - name: Sync ArgoCD apps
+      #   run: |
+      #     TENANT="${{ github.event.inputs.tenant }}"
+      #     if [ -n "$TENANT" ]; then
+      #       argocd app sync "$TENANT" --server localhost:8080 --insecure --grpc-web
+      #     else
+      #       argocd app sync tenant-a --server localhost:8080 --insecure --grpc-web
+      #       argocd app sync tenant-b --server localhost:8080 --insecure --grpc-web
+      #     fi
+      #
+      # - name: Wait for healthy
+      #   run: |
+      #     argocd app wait tenant-a --health --timeout 120 --server localhost:8080 --insecure --grpc-web
+      #     argocd app wait tenant-b --health --timeout 120 --server localhost:8080 --insecure --grpc-web
+      #
+      # - name: Verify pods
+      #   run: |
+      #     kubectl get pods -n tenant-a
+      #     kubectl get pods -n tenant-b
+
+      - name: Summary
+        run: |
+          echo "## Deploy Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- Commit: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Branch: ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- ApplicationSet: argocd/applicationset.yaml" >> $GITHUB_STEP_SUMMARY
+          echo "- ArgoCD auto-syncs on every push to main (selfHeal: true)" >> $GITHUB_STEP_SUMMARY

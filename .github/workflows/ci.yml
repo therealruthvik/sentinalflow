@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-python:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kafka-producers
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install deps
+        run: pip install -r requirements.txt ruff mypy
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Type-check (mypy)
+        run: mypy producer.py schemas.py metrics_bridge.py --ignore-missing-imports
+
+  lint-terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.0"
+
+      - name: Terraform fmt check (aws)
+        run: terraform fmt -check -recursive
+        working-directory: terraform/aws
+
+      - name: Terraform fmt check (k8s)
+        run: terraform fmt -check -recursive
+        working-directory: terraform/k8s
+
+      - name: Terraform validate (aws)
+        working-directory: terraform/aws
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      - name: Terraform validate (k8s)
+        working-directory: terraform/k8s
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+  lint-helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: "3.14.0"
+
+      - name: Lint tenant-app chart
+        run: helm lint argocd/tenant-app
+
+      - name: Template tenant-app (tenant-a)
+        run: |
+          helm template tenant-a argocd/tenant-app \
+            --set tenant.id=tenant-a \
+            --set replicaCount=2
+
+      - name: Template tenant-app (tenant-b)
+        run: |
+          helm template tenant-b argocd/tenant-app \
+            --set tenant.id=tenant-b \
+            --set replicaCount=3
+
+  test-python:
+    runs-on: ubuntu-latest
+    needs: lint-python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install deps
+        run: pip install -r kafka-producers/requirements.txt pytest
+
+      - name: Run tests
+        run: pytest tests/ -v
+        env:
+          KAFKA_BOOTSTRAP_SERVERS: "localhost:9092"  # mocked in tests

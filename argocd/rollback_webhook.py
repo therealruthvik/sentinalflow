@@ -16,7 +16,7 @@ import subprocess
 import logging
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-ARGOCD_SERVER  = "localhost:30443"
+ARGOCD_SERVER  = "localhost:8080"  # kubectl port-forward svc/argocd-server -n argocd 8080:443
 ARGOCD_USER    = "admin"
 ARGOCD_PASS    = "sentinalflow"
 
